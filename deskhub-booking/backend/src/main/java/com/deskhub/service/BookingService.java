@@ -11,8 +11,11 @@ import com.deskhub.repository.BookingRepository;
 import com.deskhub.repository.ExtensionLogRepository;
 import com.deskhub.repository.ZoneRepository;
 import java.time.LocalDate;
+import java.time.YearMonth;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -28,6 +31,8 @@ public class BookingService {
   public static final int MAX_EXTENSION_COUNT = 3;
   public static final int FULL_PRICE_EXTRA_DAYS = 5;
   public static final int MAX_HELD_DAYS = 20;
+  public static final int MAX_OVERSTAY_DAYS = 3;
+  public static final int LOST_CARD_FEE = 200_000;
   private static final List<BookingStatus> ACTIVE_STATUSES = List.of(BookingStatus.RESERVED, BookingStatus.ACTIVE);
 
   private final BookingRepository bookingRepository;
@@ -242,5 +247,80 @@ public class BookingService {
 
     List<ExtensionLog> history = extensionLogRepository.findByBookingIdOrderByIdAsc(bookingId);
     return Map.of("booking", saved, "fee", fee, "history", history);
+  }
+
+  @Transactional
+  public Booking checkoutBooking(Long bookingId, Boolean cardReturned) {
+    if (cardReturned == null) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "cardReturned must be a boolean (true or false)");
+    }
+    Booking booking = findBooking(bookingId);
+    if (booking.getStatus() != BookingStatus.ACTIVE) {
+      throw new ApiException(HttpStatus.CONFLICT, "Only ACTIVE bookings can be checked out");
+    }
+
+    LocalDate today = getToday();
+    int overdueDays = (int) Math.max(0, ChronoUnit.DAYS.between(booking.getEndDate(), today));
+    int chargedOverdueDays = Math.min(MAX_OVERSTAY_DAYS, overdueDays);
+    int overstayFee = chargedOverdueDays * booking.getZone().getDailyRate();
+    int cardFee = cardReturned ? 0 : LOST_CARD_FEE;
+    int totalCharges = overstayFee + cardFee;
+    int deposit = booking.getDeposit();
+
+    booking.setOverstayFee(overstayFee);
+    booking.setCardFee(cardFee);
+    booking.setRefundAmount(Math.max(0, deposit - totalCharges));
+    booking.setExtraCharge(Math.max(0, totalCharges - deposit));
+    booking.setStatus(BookingStatus.COMPLETED);
+    booking.setCheckoutDate(today);
+    return bookingRepository.save(booking);
+  }
+
+  public Map<String, Object> getMonthlyReport(String monthParam) {
+    if (monthParam == null || !monthParam.matches("^\\d{4}-\\d{2}$")) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "month must be in YYYY-MM format");
+    }
+    YearMonth targetMonth;
+    try {
+      targetMonth = YearMonth.parse(monthParam);
+    } catch (DateTimeParseException ex) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "month is not a valid calendar month");
+    }
+
+    Map<ZoneType, int[]> stats = new EnumMap<>(ZoneType.class);
+    for (ZoneType type : ZoneType.values()) {
+      stats.put(type, new int[] {0, 0});
+    }
+
+    List<Booking> completed = bookingRepository.findAllByOrderByIdAsc().stream()
+        .filter(b -> b.getStatus() == BookingStatus.COMPLETED && b.getCheckoutDate() != null)
+        .filter(b -> YearMonth.from(b.getCheckoutDate()).equals(targetMonth))
+        .toList();
+
+    for (Booking b : completed) {
+      int revenue = b.getBookingFee() + b.getExtensionFee() + b.getOverstayFee() + b.getCardFee();
+      int[] entry = stats.get(b.getZone().getZoneType());
+      entry[0] += 1;
+      entry[1] += revenue;
+    }
+
+    List<Map<String, Object>> groups = new ArrayList<>();
+    int totalBookings = 0;
+    int totalRevenue = 0;
+    for (ZoneType type : ZoneType.values()) {
+      int[] entry = stats.get(type);
+      totalBookings += entry[0];
+      totalRevenue += entry[1];
+      groups.add(Map.of(
+          "zoneType", type.name(),
+          "bookingCount", entry[0],
+          "revenue", entry[1]));
+    }
+
+    return Map.of(
+        "month", monthParam,
+        "groups", groups,
+        "totalBookings", totalBookings,
+        "totalRevenue", totalRevenue);
   }
 }
